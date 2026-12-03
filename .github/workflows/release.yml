@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 1.0.1)'
+        required: true
+      dmg_url:
+        description: 'Public or presigned URL to the built & notarized DMG (or upload via CLI)'
+        required: false
+      release_notes:
+        description: 'Changelog / Release Notes'
+        required: false
+        default: 'General improvements and bug fixes.'
+      is_prerelease:
+        description: 'Mark as pre-release?'
+        type: boolean
+        default: false
+  repository_dispatch:
+    types: [publish_cliptide_release]
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Publish Release & Update Appcast
+    runs-on: macos-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Resolve Inputs
+        id: vars
+        run: |
+          if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
+            VERSION="${{ github.event.client_payload.version }}"
+            DMG_URL="${{ github.event.client_payload.dmg_url }}"
+            NOTES="${{ github.event.client_payload.notes }}"
+            IS_PRE="${{ github.event.client_payload.is_prerelease }}"
+          else
+            VERSION="${{ github.event.inputs.version }}"
+            DMG_URL="${{ github.event.inputs.dmg_url }}"
+            NOTES="${{ github.event.inputs.release_notes }}"
+            IS_PRE="${{ github.event.inputs.is_prerelease }}"
+          fi
+          # Strip leading 'v' if present
+          VERSION="${VERSION#v}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "dmg_url=$DMG_URL" >> "$GITHUB_OUTPUT"
+          echo "notes=$NOTES" >> "$GITHUB_OUTPUT"
+          echo "is_pre=$IS_PRE" >> "$GITHUB_OUTPUT"
+
+      - name: Download DMG if URL provided
+        id: fetch-dmg
+        run: |
+          VERSION="${{ steps.vars.outputs.version }}"
+          DMG_NAME="Cliptide-${VERSION}.dmg"
+          DMG_URL="${{ steps.vars.outputs.dmg_url }}"
+          
+          if [ -n "$DMG_URL" ]; then
+            echo "Downloading DMG from $DMG_URL..."
+            curl -sSL -o "$DMG_NAME" "$DMG_URL"
+            SHA256=$(shasum -a 256 "$DMG_NAME" | awk '{print $1}')
+            SIZE=$(stat -f%z "$DMG_NAME")
+            echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+            echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+            echo "dmg_path=$DMG_NAME" >> "$GITHUB_OUTPUT"
+            echo "has_dmg=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No direct DMG URL provided. Using current Cask sha256 or placeholder."
+            echo "has_dmg=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Update Cask and Appcast
+        if: steps.fetch-dmg.outputs.has_dmg == 'true'
+        run: |
+          VERSION="${{ steps.vars.outputs.version }}"
+          DMG_PATH="${{ steps.fetch-dmg.outputs.dmg_path }}"
+          NOTES="${{ steps.vars.outputs.notes }}"
+          
+          python3 scripts/generate_appcast.py \
+            --version "$VERSION" \
+            --dmg-path "$DMG_PATH" \
+            --notes "$NOTES" \
+            --repo "${{ github.repository }}"
+
+      - name: Create GitHub Release
+        if: steps.fetch-dmg.outputs.has_dmg == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "v${{ steps.vars.outputs.version }}"
+          name: "Cliptide ${{ steps.vars.outputs.version }}"
+          body: ${{ steps.vars.outputs.notes }}
+          prerelease: ${{ steps.vars.outputs.is_pre == 'true' }}
+          files: |
+            ${{ steps.fetch-dmg.outputs.dmg_path }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Commit & Push Appcast and Cask Updates
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add appcast.xml Casks/cliptide.rb
+          
+          if git diff --staged --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "chore(release): publish Cliptide v${{ steps.vars.outputs.version }}"
+            git push origin main
+          fi
